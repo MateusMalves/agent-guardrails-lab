@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-guardrails-lab"
+version = "0.1.0"
+description = "Deterministic agent runtime with layered guardrails (input, tool-call, output), tracing and a labelled evaluation harness — zero-cost mock provider"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "SQLAlchemy>=2.0",
+    "pydantic>=2.6",
+]
+
+[project.scripts]
+agent-lab = "app.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+# FastAPI's Depends() in argument defaults is the framework's documented
+# dependency-injection idiom, not the mutable-default bug B008 targets.
+[tool.ruff.lint.per-file-ignores]
+"app/main.py" = ["B008"]
