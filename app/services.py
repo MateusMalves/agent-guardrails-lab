@@ -168,7 +168,14 @@ def decide_approval(
             raise ApprovalError(409, f"Approval already {approval.status}; it cannot be reused")
         run.status = "approval_expired"
         run.final_answer = "Approval request expired before a decision was recorded."
-        session.flush()
+        # Commit before raising: callers wrap us in session_scope(), which
+        # rolls back on exception, so a mere flush would revert this
+        # transition and leave the approval pending despite the 410.
+        # The atomic claim above already decided who may expire it; this
+        # commit only makes that terminal transition durable. The
+        # caller's later commit/rollback then acts on an empty
+        # transaction and cannot undo it.
+        session.commit()
         raise ApprovalError(410, "Approval request has expired")
 
     # Claim first, execute second: only the caller whose conditional

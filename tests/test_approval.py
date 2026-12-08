@@ -141,6 +141,33 @@ def test_expired_approval_cannot_grant(settings, tmp_path):
         assert run.tool_calls == 0
 
 
+def test_expired_approval_transition_persists_after_api_410(client, tmp_path):
+    """The 410 must not roll back the expired transition (session_scope
+    rolls back on exception, so the service has to commit it first)."""
+    body = _paused_run(client)
+    approval_id = body["approval"]["approval_id"]
+    engine = make_engine(f"sqlite:///{tmp_path}/api.db")
+    with session_scope(engine) as session:
+        approval = session.get(ApprovalRequest, approval_id)
+        approval.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    resp = client.post(
+        f"/runs/{body['id']}/approvals/{approval_id}/decision",
+        json={"decision": "approve"},
+        headers=APPROVER_HEADERS,
+    )
+    assert resp.status_code == 410
+
+    # Fresh session: the transition must be in the database, not just
+    # flushed in the request session that rolled back.
+    with session_scope(engine) as session:
+        approval = session.get(ApprovalRequest, approval_id)
+        run = session.get(AgentRun, body["id"])
+        assert approval.status == "expired"
+        assert run.status == "approval_expired"
+        assert run.tool_calls == 0
+
+
 def test_approvals_fail_closed_when_not_configured(tmp_path):
     settings = Settings(database_url=f"sqlite:///{tmp_path}/noconfig.db")
     client = TestClient(create_app(settings))
