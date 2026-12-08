@@ -17,6 +17,9 @@ through :func:`sanitize_for_trace` first. The policy has three tiers:
 
 Unknown fields default to the redacted tier. Structure is capped (depth,
 items per container) so a hostile payload cannot bloat the trace store.
+The one exemption is the top-level evaluation-results list (see
+:func:`sanitize_eval_results`): internally generated fixed-schema rows are
+all retained, each still sanitised under this policy.
 """
 
 from __future__ import annotations
@@ -104,3 +107,15 @@ def sanitize_for_trace(value: Any, key: str | None = None, _depth: int = 0) -> A
         return value
     # Unknown types are described, never serialised raw.
     return f"[UNSERIALIZABLE:{type(value).__name__}]"
+
+
+def sanitize_eval_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sanitise evaluation results for persistence, keeping every row.
+
+    Eval results are internally generated rows with a fixed schema, not a
+    hostile trace payload, so the top-level list is exempt from the generic
+    per-container item cap — truncating it would silently drop scenario
+    outcomes. Each row still goes through the full audit policy, so nested
+    containers, free text and credential-shaped fields stay capped/redacted.
+    """
+    return [sanitize_for_trace(row) for row in results]

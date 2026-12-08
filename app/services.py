@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.agent import ApprovalGrant, RunOutcome, run_agent
-from app.audit import sanitize_for_trace
+from app.audit import sanitize_eval_results, sanitize_for_trace
 from app.config import Settings
 from app.evaluation import run_evaluation
 from app.models import AgentRun, ApprovalRequest, EvalRun, RunStep
@@ -185,7 +185,7 @@ def decide_approval(
 
 def execute_evaluation(session: Session, settings: Settings) -> EvalRun:
     metrics, results = run_evaluation(settings)
-    eval_run = EvalRun(metrics=metrics, results=sanitize_for_trace(results))
+    eval_run = EvalRun(metrics=metrics, results=sanitize_eval_results(results))
     session.add(eval_run)
     session.flush()
     return eval_run
