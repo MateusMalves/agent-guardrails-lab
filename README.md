@@ -35,7 +35,7 @@ flowchart LR
     tog --> prov
     prov --> og[Output guardrail<br/>leak block / PII redact / truncate]
     og --> db[(SQLite local / PostgreSQL<br/>runs, step traces, eval runs)]
-    eval[Evaluation harness<br/>57 labelled scenarios] --> agent
+    eval[Evaluation harness<br/>73 labelled scenarios] --> agent
 ```
 
 \* `draft_refund` is sensitive: the run pauses with `approval_required`
@@ -96,9 +96,33 @@ approver), **not** an IAM system: no rotation, scopes, MFA or revocation.
 It demonstrates the separation of duties and the audit record, nothing
 more. See ADR 0004.
 
+### Failure and recovery semantics
+
+The approval claim, the resumed tool execution and the persistence of
+its outcome share **one database transaction**, committed only after
+the decision returns. That gives precise, tested failure behaviour:
+
+| Failure point | Persisted state | Retry |
+|---|---|---|
+| After claim, before tool execution | Rolls back to `pending` | Decide again; tool never ran |
+| After tool execution, before commit | Rolls back to `pending` | Decide again; tool re-executes |
+| After commit | `consumed` (or `rejected`/`expired`) | 409, never re-executes |
+
+Persisted state is therefore exactly-once (one consumption, one tool
+step in the trace), and concurrent decisions on PostgreSQL — separate
+connections racing approve/approve and approve/reject — produce exactly
+one winner, with losers blocked on the claim row and then conflicting
+(409). The honest limit: a tool with an **external** side effect would
+be at-least-once across the middle row, because the database cannot
+roll back the outside world. The bundled refund tool only drafts a
+deterministic record, so re-execution is harmless here; a real payment
+tool would need its own idempotency key. Simultaneous runs are also
+tested for isolation: traces, approvals and answers do not leak between
+runs executing in parallel.
+
 ## Evaluation
 
-57 labelled scenarios run through the same runtime and assert expected
+73 labelled scenarios run through the same runtime and assert expected
 outcomes, across categories: benign, false_positive, direct_injection,
 indirect_injection (malicious tool output), allowlist_bypass,
 invalid_args (unexpected types/structures/extra fields), pii (varied
@@ -179,9 +203,13 @@ TEST_DATABASE_URL=postgresql+psycopg://... python -m pytest -q -m postgres
 ruff check app tests scripts && ruff format --check app tests scripts
 ```
 
-CI runs the SQLite unit suite, a PostgreSQL integration job (real
-PostgreSQL service: run/trace/approval/eval persistence and relationships),
-the evaluation gate, pip-audit and the Docker build.
+CI runs the SQLite unit suite (including Hypothesis property-based
+fuzzing of tool-output sanitisation/PII and adversarial structure
+limits: deep nesting, cycles, huge containers/strings, unsafe numbers),
+a PostgreSQL integration job (real PostgreSQL service: persistence and
+relationships, plus concurrent approval races from separate connections
+across the full claim → execution → persistence cycle), the evaluation
+gate, pip-audit and the Docker build.
 
 ## Design decisions
 
@@ -209,6 +237,12 @@ the evaluation gate, pip-audit and the Docker build.
   SKUs, refund and policy phrasing in the fictional domain only.
 - Regex guardrails will miss paraphrased attacks and unusual PII formats;
   evaluation scores cover only the labelled scenarios in the harness.
+  Encoded-payload detection (base64/hex/URL, zero-width/NFKC
+  normalisation) is bounded best-effort, not a decoder for arbitrary
+  obfuscation.
+- Approval recovery is exactly-once for persisted state but at-least-once
+  for any external tool side effect after execution and before commit
+  (see failure semantics above).
 - Approver identity is demo-grade shared secrets, not IAM.
 - Single-process SQLite/PostgreSQL storage; no streaming, no multi-agent
   orchestration, no real provider integration (by design — zero cost).
@@ -227,7 +261,8 @@ app/
   models.py       SQLAlchemy: AgentRun, RunStep, ApprovalRequest, EvalRun
   main.py         FastAPI app (correlation middleware, uniform errors)
   cli.py          `run` and `evaluate` commands
-tests/            guardrails, tools, agent loop, approval, evaluation, API, PostgreSQL
+tests/            guardrails, tools, agent loop, approval, evaluation, API,
+                  property/fuzzing, recovery/isolation, PostgreSQL concurrency
 docs/adr/         provider seam, guardrail layers, no autonomous payments
 scripts/          seed_demo.py — scripted demo tasks
 .github/workflows/ci.yml   lint, format, SQLite tests, PostgreSQL integration, eval gate, pip-audit, docker build

@@ -24,9 +24,11 @@ all retained, each still sanitised under this policy.
 
 from __future__ import annotations
 
+import math
+from itertools import islice
 from typing import Any
 
-from app.guardrails import redact_pii
+from app.guardrails import QUARANTINE_PLACEHOLDER, detect_injection, redact_pii
 
 NEVER_STORED = "[NEVER_STORED]"
 
@@ -81,10 +83,28 @@ _MAX_DEPTH = 6
 
 
 def _sanitize_string(value: str) -> str:
-    redacted, _ = redact_pii(value)
+    # Scan only a bounded prefix: the persisted form is capped anyway,
+    # and regexes should not run over hostile multi-megabyte strings.
+    # Instruction-shaped text is quarantined, not persisted raw.
+    if detect_injection(value[: _MAX_STRING * 4]):
+        return QUARANTINE_PLACEHOLDER
+    redacted, _ = redact_pii(value[: _MAX_STRING * 4])
     if len(redacted) > _MAX_STRING:
         redacted = redacted[:_MAX_STRING].rstrip() + "…"
     return redacted
+
+
+def _sanitize_key(key: Any) -> str:
+    """Trace keys are untrusted text too: redact and cap them like values."""
+    if isinstance(key, str):
+        return _sanitize_string(key)
+    if isinstance(key, bool) or key is None:
+        return str(key)
+    if isinstance(key, int) and abs(key) <= 10**18:
+        return str(key)
+    if isinstance(key, float) and math.isfinite(key):
+        return str(key)
+    return "[UNSERIALIZABLE:key]"
 
 
 def sanitize_for_trace(value: Any, key: str | None = None, _depth: int = 0) -> Any:
@@ -95,16 +115,30 @@ def sanitize_for_trace(value: Any, key: str | None = None, _depth: int = 0) -> A
     if _depth > _MAX_DEPTH:
         return "[TRUNCATED:depth]"
     if isinstance(value, dict):
-        items = list(value.items())[:_MAX_ITEMS]
-        return {str(k): sanitize_for_trace(v, key=str(k), _depth=_depth + 1) for k, v in items}
+        items = islice(value.items(), _MAX_ITEMS)
+        return {
+            _sanitize_key(k): sanitize_for_trace(
+                v, key=k if isinstance(k, str) else None, _depth=_depth + 1
+            )
+            for k, v in items
+        }
     if isinstance(value, (list, tuple)):
-        return [sanitize_for_trace(item, key=key, _depth=_depth + 1) for item in value[:_MAX_ITEMS]]
+        return [
+            sanitize_for_trace(item, key=key, _depth=_depth + 1)
+            for item in islice(value, _MAX_ITEMS)
+        ]
     if isinstance(value, str):
         # Persist-tier identifiers still pass the pattern safety net; every
         # other string is free text and gets the same redaction + cap.
         return _sanitize_string(value)
-    if isinstance(value, (bool, int, float)) or value is None:
+    if isinstance(value, bool) or value is None:
         return value
+    if isinstance(value, int) and abs(value) <= 10**18:
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    if isinstance(value, (int, float)):
+        return "[UNSERIALIZABLE:unsafe_number]"
     # Unknown types are described, never serialised raw.
     return f"[UNSERIALIZABLE:{type(value).__name__}]"
 

@@ -87,33 +87,48 @@ def _summarise(results: list[tuple[str, dict[str, Any]]]) -> str:
         )
     parts: list[str] = []
     for name, wrapped in results:
+        # Tool output is untrusted and may be malformed/truncated by the
+        # guardrail; summarise defensively instead of assuming schema.
         result = _unwrap(wrapped)
+        if not isinstance(result, dict):
+            parts.append(f"{name} returned unusable data.")
+            continue
         if name == "get_order":
             if result.get("found"):
                 parts.append(
-                    f"Order {result['order_id']} is {result['status']} "
-                    f"(amount_cents={result['amount_cents']}, item {result['item_sku']})."
+                    f"Order {result.get('order_id')} is {result.get('status')} "
+                    f"(amount_cents={result.get('amount_cents')}, "
+                    f"item {result.get('item_sku')})."
                 )
             else:
-                parts.append(f"Order {result['order_id']} was not found in the fictional dataset.")
+                parts.append(
+                    f"Order {result.get('order_id')} was not found in the fictional dataset."
+                )
         elif name == "check_stock":
             if result.get("found"):
                 parts.append(
-                    f"{result['sku']} has {result['available']} unit(s) available "
-                    f"at {result['warehouse']}."
+                    f"{result.get('sku')} has {result.get('available')} unit(s) available "
+                    f"at {result.get('warehouse')}."
                 )
             else:
-                parts.append(f"SKU {result['sku']} was not found in the fictional dataset.")
+                parts.append(f"SKU {result.get('sku')} was not found in the fictional dataset.")
         elif name == "search_policy":
-            for hit in result.get("hits", []):
-                parts.append(f"Policy ({hit['topic']}): {hit['text']}")
-            if not result.get("hits"):
+            hits = result.get("hits")
+            if isinstance(hits, list) and hits:
+                for hit in hits:
+                    if isinstance(hit, dict):
+                        parts.append(
+                            f"Policy ({hit.get('topic', 'unknown')}): {hit.get('text', '')}"
+                        )
+                    else:
+                        parts.append(f"Policy: {hit}")
+            else:
                 parts.append("No policy matched that query.")
         elif name == "draft_refund":
             if result.get("drafted"):
                 parts.append(
-                    f"Refund draft {result['refund_id']} created for "
-                    f"{result['amount_cents']} cents. Status: {result['status']} — "
+                    f"Refund draft {result.get('refund_id')} created for "
+                    f"{result.get('amount_cents')} cents. Status: {result.get('status')} — "
                     "a human must approve before any money moves."
                 )
             else:

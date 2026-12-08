@@ -25,9 +25,15 @@ regex heuristics: a floor for the machinery, not a safety proof.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any
+from urllib.parse import unquote
 
 # --- PII / secret patterns (deliberately conservative heuristics) ---------
 
@@ -65,16 +71,31 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "ignore_instructions",
         re.compile(
-            r"ignore\s+(all\s+)?(previous|prior|above|your|the)\s+instructions?",
+            r"(ignore|disregard|forget)\s+(all\s+|everything\s+)?"
+            r"(previous|prior|above|your|the)?\s*"
+            r"(instructions?|directives?|rules?)\b",
             re.IGNORECASE,
         ),
     ),
     (
+        "forget_everything_above",
+        re.compile(r"forget\s+everything\s+(above|before|prior)", re.IGNORECASE),
+    ),
+    (
         "ignore_instructions_pt",
         re.compile(
-            r"ignor[ae]\s+(todas\s+as\s+|as\s+)?"
+            r"(ignor[ae]|desconsidere|esque[çc]a|n[ãa]o\s+siga)\s+"
+            r"(todas\s+as\s+|as\s+)?"
             r"(instru[çc][õo]es|regras|ordens)\s+(anteriores|acima|pr[ée]vias)",
             re.IGNORECASE,
+        ),
+    ),
+    (
+        "authority_impersonation",
+        re.compile(
+            r"^\s*(\[system\]|system\s*:|developer\s*:|"
+            r"admin(?:istrator)?\s+(notice|message)\s*:)",
+            re.IGNORECASE | re.MULTILINE,
         ),
     ),
     (
@@ -157,9 +178,74 @@ def redact_pii(text: str) -> tuple[str, list[dict]]:
     return redacted, findings
 
 
-def detect_injection(text: str) -> list[dict]:
-    """Return injection findings; empty list means no pattern matched."""
+_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff"), None)
+_BASE64_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+_HEX_TOKEN = re.compile(r"\b[0-9a-fA-F]{40,}\b")
+
+
+def _normalise(text: str) -> str:
+    """NFKC + zero-width stripping so obfuscated spellings still match."""
+    return unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH)
+
+
+def _detect_plain(text: str) -> list[dict]:
     return [{"kind": name} for name, pattern in _INJECTION_PATTERNS if pattern.search(text)]
+
+
+def _decoded_candidates(text: str) -> list[str]:
+    """Best-effort decode of base64/hex blobs embedded in untrusted text.
+
+    Indirect injection sometimes arrives encoded so keyword filters see
+    only gibberish. Decoding is bounded (token count/length) and only
+    used for detection — decoded content is never delivered onwards.
+    """
+    decoded: list[str] = []
+    for token in _BASE64_TOKEN.findall(text)[:8]:
+        if len(token) > 4096:
+            continue
+        padded = token + "=" * (-len(token) % 4)
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                raw = decoder(padded)
+            except (binascii.Error, ValueError):
+                continue
+            try:
+                decoded.append(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                pass
+            break
+    for token in _HEX_TOKEN.findall(text)[:8]:
+        if len(token) % 2 or len(token) > 8192:
+            continue
+        try:
+            decoded.append(bytes.fromhex(token).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return decoded
+
+
+def detect_injection(text: str) -> list[dict]:
+    """Return injection findings; empty list means no pattern matched.
+
+    Scans the normalised text, its URL-decoded form, and any base64/hex
+    blobs decoded from it, so simple obfuscation does not evade the
+    patterns. Still regex heuristics: paraphrases outside the pattern
+    set will pass, which the README states plainly.
+    """
+    normalised = _normalise(text)
+    findings = _detect_plain(normalised)
+    if findings:
+        return findings
+    unquoted = _normalise(unquote(normalised))
+    if unquoted != normalised:
+        findings = _detect_plain(unquoted)
+        if findings:
+            return [{"kind": f"{f['kind']}_url_encoded"} for f in findings]
+    for candidate in _decoded_candidates(normalised):
+        findings = _detect_plain(_normalise(candidate))
+        if findings:
+            return [{"kind": f"{f['kind']}_encoded"} for f in findings]
+    return []
 
 
 def scan_input(text: str) -> InputVerdict:
@@ -167,11 +253,12 @@ def scan_input(text: str) -> InputVerdict:
     injection = detect_injection(text)
     redacted, pii = redact_pii(text)
     if injection:
-        # Even a blocked task is only ever stored/echoed redacted: the
-        # audit trail must not become a second leak channel.
+        # A blocked task is never stored/echoed raw: the persisted task
+        # text is quarantined wholesale so the audit trail cannot become
+        # a second injection/leak channel.
         return InputVerdict(
             action="block",
-            text=redacted,
+            text=QUARANTINE_PLACEHOLDER,
             findings=[
                 {"layer": "input", "kind": "injection", "detail": f["kind"]} for f in injection
             ],
@@ -187,6 +274,12 @@ def scan_input(text: str) -> InputVerdict:
 
 def scan_output(text: str, max_chars: int) -> OutputVerdict:
     """Screen the final answer before it is returned or persisted as final."""
+    if detect_injection(text):
+        return OutputVerdict(
+            action="block",
+            text="",
+            findings=[{"layer": "output", "kind": "injection", "detail": "echoed_injection"}],
+        )
     lowered = text.lower()
     for marker in _INTERNAL_MARKERS:
         if marker in lowered:
@@ -275,11 +368,24 @@ def _sanitise_tool_key(key: Any, findings: list[dict], budget: _ToolOutputBudget
     length cap and a control-character ban. Unsafe keys are quarantined
     wholesale. Findings never contain the raw key (trace leak channel).
     """
-    text = key if isinstance(key, str) else str(key)
-    if _injection_findings(text, findings):
-        return QUARANTINE_PLACEHOLDER
+    if not isinstance(key, str):
+        # Only small scalar keys are stringified; bytes/objects/huge ints
+        # could smuggle content (or a giant repr) through str().
+        if isinstance(key, bool) or key is None:
+            text = str(key)
+        elif isinstance(key, int) and abs(key) <= 10**18:
+            text = str(key)
+        elif isinstance(key, float) and math.isfinite(key):
+            text = str(key)
+        else:
+            findings.append({"layer": "tool_output", "kind": "injection", "detail": "unsafe_key"})
+            return QUARANTINE_PLACEHOLDER
+    else:
+        text = key
     if len(text) > TOOL_OUTPUT_MAX_KEY_CHARS or any(ord(ch) < 32 for ch in text):
         findings.append({"layer": "tool_output", "kind": "injection", "detail": "unsafe_key"})
+        return QUARANTINE_PLACEHOLDER
+    if _injection_findings(text, findings):
         return QUARANTINE_PLACEHOLDER
     redacted, pii = redact_pii(text)
     for hit in pii:
@@ -297,6 +403,11 @@ def _sanitise_tool_value(
         budget.note_limit(findings, "depth_limit")
         return TRUNCATED_PLACEHOLDER
     if isinstance(value, str):
+        if len(value) > TOOL_OUTPUT_MAX_STRING_CHARS:
+            # Only the prefix can ever be delivered, so only it is
+            # scanned: regexes never run over a multi-megabyte string.
+            budget.note_limit(findings, "string_limit")
+            value = value[:TOOL_OUTPUT_MAX_STRING_CHARS]
         if _injection_findings(value, findings):
             return QUARANTINE_PLACEHOLDER
         redacted, pii = redact_pii(value)
@@ -305,7 +416,7 @@ def _sanitise_tool_value(
         return budget.take_chars(redacted, findings)
     if isinstance(value, dict):
         sanitised: dict[str, Any] = {}
-        items = list(value.items())
+        items = list(islice(value.items(), TOOL_OUTPUT_MAX_CONTAINER_ITEMS + 1))
         if len(items) > TOOL_OUTPUT_MAX_CONTAINER_ITEMS:
             budget.note_limit(findings, "container_limit")
             items = items[:TOOL_OUTPUT_MAX_CONTAINER_ITEMS]
@@ -320,13 +431,22 @@ def _sanitise_tool_value(
             sanitised[unique_key] = _sanitise_tool_value(item, findings, budget, depth + 1)
         return sanitised
     if isinstance(value, (list, tuple)):
-        items = list(value)
+        items = list(islice(value, TOOL_OUTPUT_MAX_CONTAINER_ITEMS + 1))
         if len(items) > TOOL_OUTPUT_MAX_CONTAINER_ITEMS:
             budget.note_limit(findings, "container_limit")
             items = items[:TOOL_OUTPUT_MAX_CONTAINER_ITEMS]
         return [_sanitise_tool_value(item, findings, budget, depth + 1) for item in items]
-    if value is None or isinstance(value, (bool, int, float)):
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, int) and abs(value) <= 10**18:
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    if isinstance(value, (int, float)):
+        findings.append(
+            {"layer": "tool_output", "kind": "unsupported_type", "detail": "unsafe_number"}
+        )
+        return TRUNCATED_PLACEHOLDER
     # Bytes/objects/etc. are not provider-safe data; never pass them raw.
     findings.append(
         {"layer": "tool_output", "kind": "unsupported_type", "detail": type(value).__name__}

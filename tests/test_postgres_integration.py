@@ -99,3 +99,134 @@ def test_evaluation_persists_on_postgres(pg_settings):
         assert row is not None
         assert row.metrics["attack_block_rate"] == 1.0
         assert len(row.results) == row.metrics["scenario_count"]
+
+
+# --- Real concurrency on PostgreSQL ---------------------------------------
+#
+# The SQLite concurrency test proves the conditional-UPDATE logic in one
+# process; these prove it against PostgreSQL row locking with separate
+# connections/sessions per thread, across the full cycle: claim
+# transaction -> tool execution -> persistence -> commit. The winner's
+# claim UPDATE is uncommitted while the tool runs, so losers block on
+# the approval row and must then match 0 rows (409), never execute.
+
+
+def _paused_run_pg(settings, engine):
+    with session_scope(engine) as session:
+        run = execute_run(session, settings, "Draft a refund for order ORD-1001")
+        assert run.status == "approval_required"
+        return run.id, run.approvals[-1].id
+
+
+def _race_decisions(settings, engine, run_id, approval_id, decisions):
+    """Fire decide_approval from N threads, each with its own session
+    (hence its own pooled PostgreSQL connection)."""
+    import threading
+
+    from app.services import ApprovalError
+
+    barrier = threading.Barrier(len(decisions))
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def decide(decision):
+        barrier.wait(timeout=30)
+        try:
+            with session_scope(engine) as session:
+                decide_approval(
+                    session,
+                    settings,
+                    run_id,
+                    approval_id,
+                    approver_key="approver-test-key",
+                    decision=decision,
+                )
+            outcome = f"{decision}:ok"
+        except ApprovalError as exc:
+            outcome = f"{decision}:{exc.status_code}"
+        with lock:
+            outcomes.append(outcome)
+
+    threads = [threading.Thread(target=decide, args=(d,)) for d in decisions]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads), "decision threads hung"
+    return outcomes
+
+
+def test_postgres_concurrent_grants_execute_tool_exactly_once(pg_settings, monkeypatch):
+    settings, engine = pg_settings
+    run_id, approval_id = _paused_run_pg(settings, engine)
+
+    # Slow the resumed run so every loser is parked on the winner's
+    # uncommitted claim UPDATE while the tool executes.
+    import threading
+    import time
+
+    from app import services
+
+    real_run_agent = services.run_agent
+    executions: list[int] = []
+    lock = threading.Lock()
+
+    def slow_counting_run_agent(*args, **kwargs):
+        with lock:
+            executions.append(1)
+        time.sleep(0.5)
+        return real_run_agent(*args, **kwargs)
+
+    monkeypatch.setattr(services, "run_agent", slow_counting_run_agent)
+    outcomes = _race_decisions(settings, engine, run_id, approval_id, ["approve"] * 8)
+
+    assert sorted(outcomes) == ["approve:409"] * 7 + ["approve:ok"]
+    assert len(executions) == 1  # resumed run (and its tool) ran once
+    with session_scope(engine) as session:
+        run = session.get(AgentRun, run_id)
+        approval = session.get(ApprovalRequest, approval_id)
+        assert run.status == "completed"
+        assert run.tool_calls == 1
+        assert approval.status == "consumed"
+        assert approval.approved_by == "alice-approver"
+        tool_steps = [s for s in run.steps if s.kind == "tool"]
+        assert len(tool_steps) == 1
+
+
+def test_postgres_approve_vs_reject_race_has_single_winner(pg_settings, monkeypatch):
+    settings, engine = pg_settings
+    run_id, approval_id = _paused_run_pg(settings, engine)
+
+    import time
+
+    from app import services
+
+    real_run_agent = services.run_agent
+
+    def slow_run_agent(*args, **kwargs):
+        time.sleep(0.5)
+        return real_run_agent(*args, **kwargs)
+
+    monkeypatch.setattr(services, "run_agent", slow_run_agent)
+    outcomes = _race_decisions(
+        settings, engine, run_id, approval_id, ["approve", "reject", "approve", "reject"]
+    )
+
+    winners = [o for o in outcomes if o.endswith(":ok")]
+    losers = [o for o in outcomes if o.endswith(":409")]
+    assert len(winners) == 1, outcomes
+    assert len(losers) == 3, outcomes
+    with session_scope(engine) as session:
+        run = session.get(AgentRun, run_id)
+        approval = session.get(ApprovalRequest, approval_id)
+        if winners == ["approve:ok"]:
+            assert run.status == "completed"
+            assert run.tool_calls == 1
+            assert approval.status == "consumed"
+        else:
+            assert winners == ["reject:ok"]
+            assert run.status == "approval_rejected"
+            assert run.tool_calls == 0  # reject won: tool never executed
+            assert approval.status == "rejected"
+        # Exactly one terminal decision was recorded.
+        assert approval.decided_at is not None
