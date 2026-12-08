@@ -51,7 +51,7 @@ the pending approval; resuming then only creates a draft
 |---|---|---|
 | Input | Prompt-injection patterns (ignore instructions, reveal system prompt, jailbreak persona, override rules, exfiltrate data); PII (email, CPF, card, phone) | Injection → block run, zero tools. PII → redact to `[REDACTED:<kind>]`, continue |
 | Tool-call | Registry allowlist; strict pydantic argument schemas (extra fields rejected); `max_steps` / `max_tool_calls` budgets; approval gate for sensitive tools | Blocked with a specific status (`blocked_tool`, `invalid_args`, `budget_exceeded`, `approval_required`) |
-| Tool-output | Tool results treated as untrusted data: injection/internal-marker strings quarantined, PII/secrets redacted, remainder wrapped as data (`untrusted_data`) before the provider sees it | Quarantine/redact and continue; trace records `tool_output_guardrail` verdict |
+| Tool-output | Tool results treated as untrusted data: injection/internal-marker strings quarantined (dict keys scanned too, not just values), PII/secrets redacted, depth/element/total-size limits bound the payload, remainder wrapped as data (`untrusted_data`) before the provider sees it | Quarantine/redact/truncate and continue; trace records `tool_output_guardrail` verdict |
 | Output | Internal-marker leak ("system prompt", …); PII leak; length cap | Leak → block answer. PII/overlong → redact/truncate |
 
 Every verdict lands in the persisted step trace with its findings, so a
@@ -85,8 +85,11 @@ sets on itself:
    approver keys configured, approvals fail closed (503).
 3. Granting records `approved_by`/`decided_at` and resumes the run once;
    the approval is then `consumed` and cannot be reused or moved to
-   another run. Rejecting ends the run as `approval_rejected`; deciding
-   after expiry returns 410 and ends it as `approval_expired`.
+   another run. The decision itself is an atomic conditional transition
+   (`UPDATE ... WHERE status='pending'`), so two simultaneous decisions
+   cannot both execute the tool — the loser gets 409. Rejecting ends the
+   run as `approval_rejected`; deciding after expiry returns 410 and
+   ends it as `approval_expired`.
 
 This is deliberately demo-grade identity (shared secret per named
 approver), **not** an IAM system: no rotation, scopes, MFA or revocation.

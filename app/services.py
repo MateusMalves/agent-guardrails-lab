@@ -6,6 +6,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.agent import ApprovalGrant, RunOutcome, run_agent
@@ -93,6 +94,44 @@ def authenticate_approver(settings: Settings, approver_key: str | None) -> str:
     raise ApprovalError(401, "Invalid or missing approver key")
 
 
+def _claim_approval(
+    session: Session,
+    approval: ApprovalRequest,
+    new_status: str,
+    *,
+    approved_by: str | None,
+    reason: str,
+    now: datetime,
+) -> bool:
+    """Atomically transition a pending approval; True iff this caller won.
+
+    The conditional UPDATE ... WHERE status='pending' is the single-use
+    guarantee: two simultaneous decisions can both *read* pending, but
+    only one UPDATE matches the row — the loser affects 0 rows and gets
+    a conflict instead of executing the tool a second time. Portable
+    across PostgreSQL and SQLite (no SELECT ... FOR UPDATE needed).
+    """
+    result = session.execute(
+        update(ApprovalRequest)
+        .where(ApprovalRequest.id == approval.id, ApprovalRequest.status == "pending")
+        .values(
+            status=new_status,
+            approved_by=approved_by,
+            decision_reason=sanitize_for_trace(reason) if reason else "",
+            decided_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        return False
+    # Keep the ORM object consistent with the row we just claimed.
+    approval.status = new_status
+    approval.approved_by = approved_by
+    approval.decision_reason = sanitize_for_trace(reason) if reason else ""
+    approval.decided_at = now
+    return True
+
+
 def decide_approval(
     session: Session,
     settings: Settings,
@@ -121,19 +160,33 @@ def decide_approval(
     if expires_at.tzinfo is None:  # SQLite returns naive datetimes
         expires_at = expires_at.replace(tzinfo=UTC)
     if now > expires_at:
-        approval.status = "expired"
-        approval.decided_at = now
+        claimed = _claim_approval(
+            session, approval, "expired", approved_by=None, reason="", now=now
+        )
+        if not claimed:
+            session.expire(approval)
+            raise ApprovalError(409, f"Approval already {approval.status}; it cannot be reused")
         run.status = "approval_expired"
         run.final_answer = "Approval request expired before a decision was recorded."
         session.flush()
         raise ApprovalError(410, "Approval request has expired")
 
-    approval.approved_by = approved_by
-    approval.decision_reason = sanitize_for_trace(reason) if reason else ""
-    approval.decided_at = now
+    # Claim first, execute second: only the caller whose conditional
+    # UPDATE matched the pending row may proceed (single-use under
+    # concurrency). The loser conflicts here, before any tool runs.
+    claimed = _claim_approval(
+        session,
+        approval,
+        "granted" if decision == "approve" else "rejected",
+        approved_by=approved_by,
+        reason=reason,
+        now=now,
+    )
+    if not claimed:
+        session.expire(approval)
+        raise ApprovalError(409, f"Approval already {approval.status}; it cannot be reused")
 
     if decision == "reject":
-        approval.status = "rejected"
         run.status = "approval_rejected"
         run.final_answer = (
             f"Human approver {approved_by} rejected the sensitive tool call; nothing was executed."
@@ -156,7 +209,6 @@ def decide_approval(
         session.flush()
         return run
 
-    approval.status = "granted"
     grant = ApprovalGrant(
         approval_id=approval.id,
         approved_by=approved_by,
