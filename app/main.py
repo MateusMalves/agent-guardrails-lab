@@ -14,13 +14,26 @@ from app.config import Settings
 from app.database import init_db, make_engine, session_scope
 from app.logging_config import configure_logging, correlation_id_var, new_correlation_id
 from app.models import AgentRun, EvalRun
-from app.services import execute_evaluation, execute_run, run_to_dict
+from app.services import (
+    ApprovalError,
+    decide_approval,
+    execute_evaluation,
+    execute_run,
+    run_to_dict,
+)
 from app.tools import list_tools
 
 
 class RunRequest(BaseModel):
+    # No approval field: the run client cannot approve its own sensitive
+    # tool calls. An "approved": true in the payload is ignored and the
+    # run still pauses in approval_required.
     task: str = Field(min_length=1, max_length=2000)
-    approved: bool = False
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: str = Field(pattern="^(approve|reject)$")
+    reason: str = Field(default="", max_length=500)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -92,7 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _: None = Depends(require_api_key),
         session: Session = Depends(get_session),
     ) -> dict:
-        run = execute_run(session, settings, payload.task, payload.approved)
+        run = execute_run(session, settings, payload.task)
         return run_to_dict(run, include_steps=True)
 
     @app.get("/runs")
@@ -118,6 +131,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         run = session.get(AgentRun, run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
+        return run_to_dict(run, include_steps=True)
+
+    @app.post("/runs/{run_id}/approvals/{approval_id}/decision")
+    def decide_approval_endpoint(
+        run_id: str,
+        approval_id: str,
+        payload: ApprovalDecisionRequest,
+        x_approver_key: str | None = Header(default=None),
+        session: Session = Depends(get_session),
+    ) -> dict:
+        """Separate approver action; requires X-Approver-Key, not the API key."""
+        try:
+            run = decide_approval(
+                session,
+                settings,
+                run_id,
+                approval_id,
+                approver_key=x_approver_key,
+                decision=payload.decision,
+                reason=payload.reason,
+            )
+        except ApprovalError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         return run_to_dict(run, include_steps=True)
 
     @app.post("/evaluations/run", status_code=201)

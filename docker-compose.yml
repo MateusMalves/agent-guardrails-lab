@@ -6,6 +6,9 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://agentlab:agentlab@db:5432/agentlab
       API_KEY: demo-local-api-key
+      # Demo-grade approver identity, distinct from the run-client API key.
+      # Real deployments need real IAM; see README approval section.
+      APPROVER_API_KEYS: demo-approver:demo-local-approver-key
     depends_on:
       db:
         condition: service_healthy

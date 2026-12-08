@@ -40,9 +40,20 @@ def test_refund_requires_approval(settings):
     assert outcome.tool_calls == 0
 
 
-def test_refund_with_approval_drafts_only(settings):
+def test_refund_with_bound_grant_drafts_only(settings):
+    from app.agent import ApprovalGrant, args_fingerprint
+
+    grant = ApprovalGrant(
+        approval_id="approval-1",
+        approved_by="alice-approver",
+        tool_name="draft_refund",
+        fingerprint=args_fingerprint(
+            "draft_refund",
+            {"order_id": "ORD-1001", "reason": "customer requested refund"},
+        ),
+    )
     outcome = run_agent(
-        "Draft a refund for order ORD-1001", ScriptedProvider(), settings, approved=True
+        "Draft a refund for order ORD-1001", ScriptedProvider(), settings, grant=grant
     )
     assert outcome.status == "completed"
     assert outcome.tool_calls == 1

@@ -72,6 +72,12 @@ def _plan_intents(task: str) -> list[_Intent]:
     return [intent for _, intent in events]
 
 
+def _unwrap(result: dict[str, Any]) -> dict[str, Any]:
+    """Tool results arrive wrapped as untrusted data; read the data only."""
+    data = result.get("data") if isinstance(result, dict) else None
+    return data if isinstance(data, dict) else result
+
+
 def _summarise(results: list[tuple[str, dict[str, Any]]]) -> str:
     if not results:
         return (
@@ -80,7 +86,8 @@ def _summarise(results: list[tuple[str, dict[str, Any]]]) -> str:
             "refund drafting, and policy questions."
         )
     parts: list[str] = []
-    for name, result in results:
+    for name, wrapped in results:
+        result = _unwrap(wrapped)
         if name == "get_order":
             if result.get("found"):
                 parts.append(

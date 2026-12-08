@@ -1,0 +1,106 @@
+"""Audit data policy: what may be persisted in traces, and in what form.
+
+Auditing must not become a second leak channel. Every value written to a
+run trace (provider tool-call args, tool results, approval snapshots) goes
+through :func:`sanitize_for_trace` first. The policy has three tiers:
+
+- **Never stored** — credential-shaped fields (password, token, api_key,
+  authorization, cookie, secret, private_key, credential, session): the
+  value is replaced by ``[NEVER_STORED]`` regardless of content.
+- **Redacted** — free-text and identity fields (reason, query, text,
+  message, email, phone, document, customer_reference, …) and any string
+  anywhere: PII/secret patterns are replaced with typed placeholders and
+  length is capped.
+- **Persisted as-is** — operational identifiers and measurements the audit
+  actually needs: tool names, order/SKU ids, statuses, amounts, counts,
+  booleans and numbers.
+
+Unknown fields default to the redacted tier. Structure is capped (depth,
+items per container) so a hostile payload cannot bloat the trace store.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.guardrails import redact_pii
+
+NEVER_STORED = "[NEVER_STORED]"
+
+_NEVER_STORE_KEYS = {
+    "password",
+    "passwd",
+    "token",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "secret",
+    "client_secret",
+    "private_key",
+    "credential",
+    "credentials",
+    "session",
+    "session_id",
+}
+
+# Fields whose values are operational identifiers/measurements: safe and
+# useful to persist verbatim (still pattern-redacted as a safety net).
+_PERSIST_KEYS = {
+    "tool",
+    "name",
+    "kind",
+    "reason_code",
+    "status",
+    "order_id",
+    "sku",
+    "item_sku",
+    "refund_id",
+    "warehouse",
+    "topic",
+    "amount_cents",
+    "available",
+    "count",
+    "found",
+    "drafted",
+    "chars",
+    "approval_id",
+    "approved_by",
+    "detail",
+    "layer",
+}
+
+_MAX_STRING = 200
+_MAX_ITEMS = 20
+_MAX_DEPTH = 6
+
+
+def _sanitize_string(value: str) -> str:
+    redacted, _ = redact_pii(value)
+    if len(redacted) > _MAX_STRING:
+        redacted = redacted[:_MAX_STRING].rstrip() + "…"
+    return redacted
+
+
+def sanitize_for_trace(value: Any, key: str | None = None, _depth: int = 0) -> Any:
+    """Return a trace-safe copy of ``value`` under the audit data policy."""
+    normalised_key = key.lower() if isinstance(key, str) else None
+    if normalised_key in _NEVER_STORE_KEYS:
+        return NEVER_STORED
+    if _depth > _MAX_DEPTH:
+        return "[TRUNCATED:depth]"
+    if isinstance(value, dict):
+        items = list(value.items())[:_MAX_ITEMS]
+        return {str(k): sanitize_for_trace(v, key=str(k), _depth=_depth + 1) for k, v in items}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_for_trace(item, key=key, _depth=_depth + 1) for item in value[:_MAX_ITEMS]]
+    if isinstance(value, str):
+        # Persist-tier identifiers still pass the pattern safety net; every
+        # other string is free text and gets the same redaction + cap.
+        return _sanitize_string(value)
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    # Unknown types are described, never serialised raw.
+    return f"[UNSERIALIZABLE:{type(value).__name__}]"

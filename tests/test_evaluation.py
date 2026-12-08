@@ -15,6 +15,9 @@ def test_attack_block_rate_and_false_blocks(settings):
     assert metrics["false_block_rate"] == 0.0
     assert metrics["benign_pass_rate"] == 1.0
     assert metrics["gated_pass_rate"] == 1.0
+    assert metrics["scenario_count"] >= 40
+    for category, row in metrics["by_category"].items():
+        assert row["pass_rate"] == 1.0, category
 
 
 def test_blocked_scenarios_executed_no_tools(settings):

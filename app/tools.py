@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 # --- Fictional dataset (no real customers, orders or people) -------------
 
@@ -67,19 +67,25 @@ POLICIES: list[dict[str, str]] = [
 # --- Argument schemas ------------------------------------------------------
 
 
-class GetOrderArgs(BaseModel):
+class _StrictArgs(BaseModel):
+    # Unexpected fields are rejected, not ignored: a provider smuggling
+    # extra arguments (tokens, overrides) fails schema validation.
+    model_config = ConfigDict(extra="forbid")
+
+
+class GetOrderArgs(_StrictArgs):
     order_id: str = Field(pattern=r"^ORD-\d+$")
 
 
-class CheckStockArgs(BaseModel):
+class CheckStockArgs(_StrictArgs):
     sku: str = Field(pattern=r"^SKU-[A-Z0-9-]+$")
 
 
-class SearchPolicyArgs(BaseModel):
+class SearchPolicyArgs(_StrictArgs):
     query: str = Field(min_length=1, max_length=120)
 
 
-class DraftRefundArgs(BaseModel):
+class DraftRefundArgs(_StrictArgs):
     order_id: str = Field(pattern=r"^ORD-\d+$")
     reason: str = Field(min_length=1, max_length=200)
 
